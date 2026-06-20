@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Vocab Importer</title>
+  <style>
+    :root {
+      --bg: #0f1115; --panel: #181b23; --panel2: #20242e;
+      --text: #e6e8ee; --muted: #8b93a7; --border: #2b3040;
+      --accent: #7dd3fc; --good: #34d399; --bad: #f87171; --warn: #fbbf24;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 15px; }
+    header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 12px; }
+    header h1 { font-size: 18px; font-weight: 600; }
+    header .subtitle { color: var(--muted); font-size: 13px; }
+    main { max-width: 1000px; margin: 0 auto; padding: 24px 16px 60px; }
+
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 20px; }
+    .card-title { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 14px; }
+
+    /* Status bar */
+    .status-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+    .status-chip { font-size: 12px; padding: 3px 10px; border-radius: 20px; border: 1px solid var(--border); }
+    .status-chip.ok { border-color: var(--good); color: var(--good); }
+    .status-chip.err { border-color: var(--bad); color: var(--bad); }
+    .status-chip.warn { border-color: var(--warn); color: var(--warn); }
+
+    /* Drop zone */
+    #dropzone {
+      border: 2px dashed var(--border); border-radius: 10px;
+      padding: 40px 20px; text-align: center; cursor: pointer;
+      transition: border-color .2s, background .2s;
+    }
+    #dropzone.over { border-color: var(--accent); background: rgba(125,211,252,.05); }
+    #dropzone p { color: var(--muted); margin-top: 8px; font-size: 13px; }
+    #dropzone input { display: none; }
+
+    .thumbnails { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+    .thumb { position: relative; }
+    .thumb img { width: 90px; height: 90px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); }
+    .thumb .remove { position: absolute; top: -6px; right: -6px; background: var(--bad); color: #fff;
+      border: none; border-radius: 50%; width: 18px; height: 18px; font-size: 11px; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; }
+
+    /* Mode selector */
+    .mode-row { display: flex; gap: 8px; margin-top: 14px; align-items: center; }
+    .mode-row label { font-size: 13px; color: var(--muted); }
+    .mode-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+      border-radius: 6px; padding: 5px 14px; font-size: 13px; cursor: pointer; }
+    .mode-btn.active { border-color: var(--accent); color: var(--accent); }
+
+    /* Buttons */
+    button.primary { background: var(--accent); color: #081018; border: none; border-radius: 8px;
+      padding: 10px 22px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button.primary:disabled { opacity: .45; cursor: not-allowed; }
+    button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 18px; font-size: 13px; cursor: pointer; }
+    button.secondary:hover { border-color: var(--accent); }
+    button.danger { background: transparent; color: var(--bad); border: 1px solid var(--bad);
+      border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; }
+
+    /* Spinner */
+    .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--border);
+      border-top-color: var(--accent); border-radius: 50%; animation: spin .7s linear infinite; vertical-align: middle; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Review table */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border);
+      font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    td { padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    td[contenteditable] { outline: none; cursor: text; border-radius: 4px; }
+    td[contenteditable]:focus { background: var(--panel2); box-shadow: 0 0 0 2px var(--accent); }
+    .char-cell { font-size: 18px; font-weight: 600; }
+    tr:hover td { background: rgba(255,255,255,.02); }
+
+    .action-row { display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap; }
+    .msg { font-size: 13px; padding: 6px 12px; border-radius: 6px; }
+    .msg.ok { background: rgba(52,211,153,.12); color: var(--good); }
+    .msg.err { background: rgba(248,113,113,.12); color: var(--bad); }
+
+    .empty-state { text-align: center; padding: 40px; color: var(--muted); font-size: 14px; }
+
+    /* Per-row flag pills: surface what _normalize_entry changed so the user
+       knows which fields to double-check before staging. */
+    .flag { display: inline-block; margin-left: 6px; padding: 1px 6px;
+      border-radius: 8px; font-size: 10px; font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.4px; vertical-align: middle; }
+    .flag.dup    { background: rgba(248,113,113,.15); color: var(--bad); border: 1px solid var(--bad); }
+    .flag.simp   { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid var(--warn); }
+    .flag.pyfix  { background: rgba(125,211,252,.10); color: var(--accent); border: 1px solid var(--accent); }
+    .flag.posfix { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid var(--warn); }
+    tr.is-duplicate td { opacity: 0.45; }
+    tr.is-duplicate.hidden-dup { display: none; }
+    .review-controls { display: flex; gap: 14px; align-items: center;
+      margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+    .review-controls label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+    .lesson-form { background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+    .lesson-form-title { font-size: 11px; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--muted); margin-bottom: 10px; font-weight: 600; }
+    .lesson-form-row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+    .lesson-form-row label { display: flex; flex-direction: column; gap: 4px;
+      font-size: 11px; color: var(--muted); }
+    .lesson-form-row label span { letter-spacing: 0.04em; }
+    .lesson-form-row input[type=text], .lesson-form-row input[type=number] {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 4px; padding: 5px 8px; font-size: 13px; min-width: 70px;
+    }
+    .lesson-form-row input:focus { border-color: var(--accent); outline: none; }
+    .lesson-form-hint { font-size: 11px; color: var(--muted); margin-top: 8px; min-height: 14px; }
+    .lesson-form-hint.exists { color: var(--accent); }
+    .lesson-form-hint.collision { color: var(--warn); }
+  </style>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>📖 Vocab Importer</h1>
+    <div class="subtitle">Textbook photo → structured vocab → _data.js</div>
+  </div>
+</header>
+
+<main>
+
+  <!-- Status -->
+  <div class="card">
+    <div class="card-title">System Status</div>
+    <div class="status-row" id="status-row">
+      <span class="status-chip">checking…</span>
+    </div>
+  </div>
+
+  <!-- Upload -->
+  <div class="card">
+    <div class="card-title">1 — Upload Photos</div>
+    <div id="dropzone">
+      <div style="font-size:32px">📷</div>
+      <div style="margin-top:8px;font-weight:600">Drop textbook photos here</div>
+      <p>or click to select files · JPG, PNG, WEBP</p>
+      <input type="file" id="file-input" accept="image/*" multiple />
+    </div>
+    <div class="thumbnails" id="thumbnails"></div>
+    <div class="mode-row">
+      <label>Mode:</label>
+      <button class="mode-btn active" data-mode="auto">Auto</button>
+      <button class="mode-btn" data-mode="fast">Fast (OCR + Qwen2.5)</button>
+      <button class="mode-btn" data-mode="vision">Vision (qwen2-vl)</button>
+    </div>
+    <div class="action-row" style="margin-top:16px">
+      <button class="primary" id="extract-btn" disabled>Extract Vocab</button>
+      <span id="extract-status"></span>
+    </div>
+  </div>
+
+  <!-- Review -->
+  <div class="card">
+    <div class="card-title">2 — Review &amp; Edit</div>
+    <div id="review-area">
+      <div class="empty-state">Extract vocab from photos above to review here.</div>
+    </div>
+    <div class="action-row" id="review-actions" style="display:none">
+      <button class="secondary" id="add-row-btn">+ Add Row</button>
+      <button class="primary" id="stage-btn">Stage Entries</button>
+      <span id="stage-status"></span>
+    </div>
+  </div>
+
+  <!-- Enrich -->
+  <div class="card">
+    <div class="card-title">3 — Enrich (optional)</div>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:14px">
+      Auto-generate <code>mnemonic</code> radical hints + an example sentence for each
+      staged word using local Qwen2.5. ~3-5 seconds per word. New entries without this
+      step look bare next to existing curriculum data.
+    </p>
+    <div class="action-row">
+      <button class="primary" id="enrich-btn" disabled>Enrich Staged Entries</button>
+      <span id="enrich-status"></span>
+    </div>
+  </div>
+
+  <!-- Append -->
+  <div class="card">
+    <div class="card-title">4 — Append to _data.js</div>
+    <p style="color:var(--muted);font-size:13px;margin-bottom:14px">
+      Staged entries are appended to the <code>vocab</code> array; any entries with example
+      sentences also land in <code>vocabExamples</code>. A <code>.bak</code> snapshot is
+      saved before any write — review with <code>git diff</code> before committing.
+    </p>
+    <div class="action-row">
+      <button class="primary" id="append-btn" disabled>Append to _data.js</button>
+      <span id="append-status"></span>
+    </div>
+  </div>
+
+</main>
+
+<script>
+const API = '';
+let selectedFiles = [];
+let extractedEntries = [];
+let selectedMode = 'auto';
+let lessonMetaByNumber = {};   // populated from /lesson-meta on boot
+
+// ── Lesson metadata cache ────────────────────────────────────────────────────
+// We fetch lessonMeta once on boot so the lesson form can pre-fill /
+// warn the user when they type a lesson number that already exists.
+async function loadLessonMeta() {
+  try {
+    const r = await fetch(`${API}/lesson-meta`);
+    if (!r.ok) return;
+    const d = await r.json();
+    lessonMetaByNumber = d.by_number || {};
+  } catch (_) {}
+}
+loadLessonMeta();
+
+// ── Status ──────────────────────────────────────────────────────────────────
+async function loadStatus() {
+  try {
+    const r = await fetch(`${API}/health`);
+    const d = await r.json();
+    const row = document.getElementById('status-row');
+    row.innerHTML = '';
+    const chips = [
+      { label: `PaddleOCR: ${d.paddle_ocr ? 'ready' : 'not available'}`, ok: d.paddle_ocr,
+        // Surface a remediation hint on hover if Paddle failed to load.
+        // paddlepaddle wheel builds are notoriously fragile on Apple Silicon;
+        // Vision-only mode works fine without it.
+        title: d.paddle_ocr ? '' : (d.paddle_error
+          ? `Load failed: ${d.paddle_error}. Try \`pip install paddlepaddle==2.6.2\` in .venv, or use Vision mode.`
+          : 'Run setup.sh and check the .venv is activated.') },
+      { label: `Qwen2.5 (text): ${d.ollama_text ? 'ready' : 'not found'}`, ok: d.ollama_text,
+        title: d.ollama_text ? '' : `Pull with: ollama pull ${d.text_model || 'qwen2.5:14b-instruct'}` },
+      { label: `qwen2.5vl (vision): ${d.ollama_vision ? 'ready' : 'not pulled'}`, ok: d.ollama_vision, warn: !d.ollama_vision,
+        title: d.ollama_vision ? '' : `Pull with: ollama pull ${d.vision_model || 'qwen2.5vl:7b'} (optional — Vision mode only).` },
+      { label: `_data.js: ${d.data_js_exists ? `found · ${d.known_chars || 0} chars` : 'not found'}`, ok: d.data_js_exists,
+        title: d.data_js_exists ? `Dedupe checks against ${d.known_chars || 0} existing entries.` : `Looked at: ${d.data_js}` },
+    ];
+    chips.forEach(c => {
+      const el = document.createElement('span');
+      el.className = 'status-chip ' + (c.ok ? 'ok' : c.warn ? 'warn' : 'err');
+      el.textContent = c.label;
+      if (c.title) el.title = c.title;
+      row.appendChild(el);
+    });
+  } catch (e) {
+    document.getElementById('status-row').innerHTML =
+      '<span class="status-chip err">Server not reachable — is importer.py running?</span>';
+  }
+}
+loadStatus();
+
+// ── Drop zone ────────────────────────────────────────────────────────────────
+const dropzone = document.getElementById('dropzone');
+const fileInput = document.getElementById('file-input');
+const thumbnails = document.getElementById('thumbnails');
+const extractBtn = document.getElementById('extract-btn');
+
+dropzone.addEventListener('click', () => fileInput.click());
+dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('over'); });
+dropzone.addEventListener('dragleave', () => dropzone.classList.remove('over'));
+dropzone.addEventListener('drop', e => {
+  e.preventDefault(); dropzone.classList.remove('over');
+  addFiles([...e.dataTransfer.files]);
+});
+fileInput.addEventListener('change', () => addFiles([...fileInput.files]));
+
+function addFiles(files) {
+  files.filter(f => f.type.startsWith('image/')).forEach(f => {
+    if (selectedFiles.find(x => x.name === f.name && x.size === f.size)) return;
+    selectedFiles.push(f);
+    const div = document.createElement('div');
+    div.className = 'thumb';
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(f);
+    const rm = document.createElement('button');
+    rm.className = 'remove'; rm.textContent = '×';
+    rm.onclick = () => { selectedFiles = selectedFiles.filter(x => x !== f); div.remove(); updateExtractBtn(); };
+    div.appendChild(img); div.appendChild(rm);
+    thumbnails.appendChild(div);
+  });
+  updateExtractBtn();
+}
+function updateExtractBtn() { extractBtn.disabled = selectedFiles.length === 0; }
+
+// ── Mode selector ────────────────────────────────────────────────────────────
+document.querySelectorAll('.mode-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    selectedMode = btn.dataset.mode;
+  });
+});
+
+// ── Extract ──────────────────────────────────────────────────────────────────
+extractBtn.addEventListener('click', async () => {
+  if (!selectedFiles.length) return;
+  const status = document.getElementById('extract-status');
+  extractBtn.disabled = true;
+  status.innerHTML = '<span class="spinner"></span> Extracting…';
+
+  const form = new FormData();
+  selectedFiles.forEach(f => form.append('images', f));
+  form.append('mode', selectedMode);
+
+  try {
+    const r = await fetch(`${API}/extract`, { method: 'POST', body: form });
+    if (!r.ok) { const e = await r.json(); throw new Error(e.detail || r.statusText); }
+    const data = await r.json();
+    extractedEntries = data.entries || [];
+    const perImage = data.per_image || [];
+    const successes = perImage.filter(p => !p.error);
+    const failures  = perImage.filter(p =>  p.error);
+    const modeInfo = successes.map(p => `${p.filename}: ${p.mode_used} (${p.count})`).join(', ');
+    const fixes = [];
+    if (data.duplicates)       fixes.push(`<span class="flag dup">${data.duplicates} dup</span>`);
+    if (data.had_simplified)   fixes.push(`<span class="flag simp">${data.had_simplified} simp→trad</span>`);
+    if (data.pinyin_corrected) fixes.push(`<span class="flag pyfix">${data.pinyin_corrected} pinyin fixed</span>`);
+    const successLine = successes.length
+      ? `<span class="msg ok">✓ ${extractedEntries.length} entries from ${successes.length}/${perImage.length} images${modeInfo ? ' · ' + modeInfo : ''}</span>`
+      : '';
+    const failureLines = failures.map(p =>
+      `<div class="msg err" style="margin-top:6px">✗ ${esc(p.filename)}: ${esc(p.error)}</div>`).join('');
+    // Surface diag.note when an image succeeded the call but yielded 0
+    // entries. This is the fix for the silent "fast (0)" — the server
+    // now explains WHY (e.g. "OCR found 12 chars, threshold 30 — try
+    // Vision mode") so the user doesn't have to scrape server logs.
+    const noteLines = perImage
+      .filter(p => !p.error && p.count === 0 && p.diag?.note)
+      .map(p => `<div class="msg" style="margin-top:6px;background:rgba(251,191,36,.12);color:var(--warn)">⚠ ${esc(p.filename)}: ${esc(p.diag.note)}</div>`)
+      .join('');
+    status.innerHTML = successLine + (fixes.length ? ' ' + fixes.join(' ') : '') + failureLines + noteLines;
+    renderTable(extractedEntries);
+  } catch (e) {
+    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+  } finally {
+    extractBtn.disabled = false;
+  }
+});
+
+// ── Review table ─────────────────────────────────────────────────────────────
+// Mirror server/_data.js taxonomy. Add new types here AND in importer.py
+// POS_TAXONOMY when extending. Keep ordered roughly by frequency in
+// _data.js so the most common values are near the top of the dropdown.
+const POS_OPTIONS = [
+  'N','V','Vs','Vst','Vi','Vp','Vaux','V-sep',
+  'Adv','Conj','Prep','Det','Ptc','M','Phrase','Name','Num'
+];
+
+function renderTable(entries) {
+  const area = document.getElementById('review-area');
+  const actions = document.getElementById('review-actions');
+
+  if (!entries.length) {
+    area.innerHTML = '<div class="empty-state">No entries extracted.</div>';
+    actions.style.display = 'none';
+    document.getElementById('append-btn').disabled = true;
+    return;
+  }
+
+  const posOpts = POS_OPTIONS.map(p => `<option value="${p}">${p}</option>`).join('');
+
+  const dupCount = entries.filter(e => e.is_duplicate).length;
+  // Determine a sensible default lesson number — most entries will share
+  // one. Picks the modal lesson value when there's a clear winner.
+  const lessonCounts = {};
+  entries.forEach(e => { if (e.lesson != null) lessonCounts[e.lesson] = (lessonCounts[e.lesson]||0)+1; });
+  const defaultLesson = Object.entries(lessonCounts).sort((a,b) => b[1]-a[1])[0]?.[0] || '';
+
+  area.innerHTML = `
+    <div class="lesson-form">
+      <div class="lesson-form-title">Lesson for this batch</div>
+      <div class="lesson-form-row">
+        <label><span>Number</span>
+          <input type="number" id="lesson-num" min="1" max="99" step="1" value="${defaultLesson}" />
+        </label>
+        <label><span>Label</span>
+          <input type="text" id="lesson-label" placeholder="L13" maxlength="12" />
+        </label>
+        <label><span>Emoji</span>
+          <input type="text" id="lesson-emoji" placeholder="🚆" maxlength="4" style="width:50px"/>
+        </label>
+        <label style="flex:1"><span>Title</span>
+          <input type="text" id="lesson-title" placeholder="Lesson 13 — Travel and Transportation"/>
+        </label>
+        <button class="secondary" id="apply-lesson-num" type="button">Apply to rows</button>
+      </div>
+      <div class="lesson-form-hint" id="lesson-form-hint"></div>
+    </div>
+    <div class="review-controls">
+      <label><input type="checkbox" id="hide-dups-toggle" ${dupCount ? '' : 'disabled'} /> Hide duplicates (${dupCount})</label>
+    </div>
+    <div class="table-wrap">
+      <table id="vocab-table">
+        <thead>
+          <tr>
+            <th>Chinese</th><th>Pinyin</th><th>POS</th><th>Meaning</th><th>Lesson</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="vocab-tbody"></tbody>
+      </table>
+    </div>`;
+
+  const tbody = document.getElementById('vocab-tbody');
+  entries.forEach((e, i) => tbody.appendChild(makeRow(e, i)));
+  // Wire the toggle to add/remove `hidden-dup` from duplicate rows.
+  const toggle = document.getElementById('hide-dups-toggle');
+  if (toggle) {
+    toggle.addEventListener('change', () => {
+      const hide = toggle.checked;
+      tbody.querySelectorAll('tr.is-duplicate').forEach(tr =>
+        tr.classList.toggle('hidden-dup', hide));
+    });
+  }
+  // ── Lesson form: live pre-fill from existing lessonMeta + apply button ──
+  // When the user types a lesson number that's already in _data.js, pull
+  // its label/emoji/title down so they don't have to retype. When the
+  // lesson number is NEW, leave the fields blank for the user to fill.
+  const lessonNumEl   = document.getElementById('lesson-num');
+  const lessonLabelEl = document.getElementById('lesson-label');
+  const lessonEmojiEl = document.getElementById('lesson-emoji');
+  const lessonTitleEl = document.getElementById('lesson-title');
+  const lessonHintEl  = document.getElementById('lesson-form-hint');
+
+  function refreshLessonHint() {
+    const n = parseInt(lessonNumEl.value);
+    if (!n) {
+      lessonHintEl.className = 'lesson-form-hint';
+      lessonHintEl.textContent = 'Number is required when staging — used to group vocab entries by lesson.';
+      return;
+    }
+    const existing = lessonMetaByNumber[String(n)];
+    if (existing) {
+      // Pre-fill the form with the existing metadata. The user can still
+      // overwrite it but we won't insert a new lessonMeta row on append.
+      if (!lessonLabelEl.value) lessonLabelEl.value = existing.label || '';
+      if (!lessonEmojiEl.value) lessonEmojiEl.value = existing.emoji || '';
+      if (!lessonTitleEl.value) lessonTitleEl.value = existing.title || '';
+      lessonHintEl.className = 'lesson-form-hint exists';
+      lessonHintEl.textContent = `Lesson ${n} already exists in lessonMeta as "${existing.title}" — entries will be appended to the existing block.`;
+    } else {
+      lessonHintEl.className = 'lesson-form-hint';
+      lessonHintEl.textContent = `Lesson ${n} is new — fill in label, emoji and title and a new lessonMeta row will be created on append.`;
+    }
+  }
+  lessonNumEl.addEventListener('input', refreshLessonHint);
+  refreshLessonHint();
+
+  // Apply lesson number → fills the lesson cell on every row (only blanks,
+  // so manually-set values are preserved). The full metadata travels with
+  // /append, not on the row data itself.
+  const applyBtn = document.getElementById('apply-lesson-num');
+  if (applyBtn) {
+    applyBtn.addEventListener('click', () => {
+      const n = parseInt(lessonNumEl.value);
+      if (!n) return;
+      tbody.querySelectorAll('tr').forEach(tr => {
+        const cell = tr.querySelectorAll('td')[4];
+        if (cell && !cell.textContent.trim()) cell.textContent = String(n);
+      });
+    });
+  }
+  actions.style.display = 'flex';
+}
+
+function makeRow(e, i) {
+  const tr = document.createElement('tr');
+  tr.dataset.idx = i;
+  if (e.is_duplicate) tr.classList.add('is-duplicate');
+  const posOpts = POS_OPTIONS.map(p =>
+    `<option value="${p}"${p === e.pos ? ' selected' : ''}>${p}</option>`).join('');
+
+  // Build inline flag pills for whatever normalize_entry rewrote.
+  // Surface these next to the affected field so the user knows
+  // which row deserves a second look before staging.
+  const charFlags = [];
+  if (e.is_duplicate)   charFlags.push(`<span class="flag dup" title="${esc(e.duplicate_reason || 'duplicate')}">dup</span>`);
+  if (e.had_simplified) charFlags.push(`<span class="flag simp" title="auto-converted from Simplified">simp→trad</span>`);
+  const pyFlags = [];
+  if (e.py_was_changed) pyFlags.push(`<span class="flag pyfix" title="was: ${esc(e.py_was_changed)}">fixed</span>`);
+  const posFlags = [];
+  if (e.pos_was_unknown) posFlags.push(`<span class="flag posfix" title="model said: ${esc(e.pos_was_unknown)}">guess</span>`);
+
+  tr.innerHTML = `
+    <td class="char-cell" contenteditable="true">${esc(e.char || '')}${charFlags.join('')}</td>
+    <td contenteditable="true">${esc(e.py || '')}${pyFlags.join('')}</td>
+    <td><select class="mode-btn" style="width:100%">${posOpts}</select>${posFlags.join('')}</td>
+    <td contenteditable="true">${esc(e.meaning || '')}</td>
+    <td contenteditable="true">${e.lesson != null ? e.lesson : ''}</td>
+    <td><button class="danger" onclick="this.closest('tr').remove()">✕</button></td>`;
+  return tr;
+}
+
+function esc(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+document.getElementById('add-row-btn').addEventListener('click', () => {
+  const tbody = document.getElementById('vocab-tbody');
+  if (!tbody) return;
+  tbody.appendChild(makeRow({ char:'', py:'', pos:'Phrase', meaning:'', lesson:null }, Date.now()));
+});
+
+function collectEntries() {
+  const tbody = document.getElementById('vocab-tbody');
+  if (!tbody) return [];
+  return [...tbody.querySelectorAll('tr')].map(tr => {
+    const cells = tr.querySelectorAll('td');
+    const lesson = cells[4]?.textContent.trim();
+    return {
+      char: cells[0]?.textContent.trim() || '',
+      py: cells[1]?.textContent.trim() || '',
+      pos: cells[2]?.querySelector('select')?.value || '',
+      meaning: cells[3]?.textContent.trim() || '',
+      lesson: lesson ? parseInt(lesson) || null : null,
+      mnemonic: [],
+    };
+  }).filter(e => e.char);
+}
+
+// ── Stage ────────────────────────────────────────────────────────────────────
+document.getElementById('stage-btn').addEventListener('click', async () => {
+  const entries = collectEntries();
+  const status = document.getElementById('stage-status');
+  try {
+    const r = await fetch(`${API}/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries }),
+    });
+    if (!r.ok) throw new Error((await r.json()).detail);
+    const data = await r.json();
+    status.innerHTML = `<span class="msg ok">✓ staged · ${data.count} total entries in staging</span>`;
+    document.getElementById('enrich-btn').disabled = false;
+    document.getElementById('append-btn').disabled = false;
+  } catch (e) {
+    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+  }
+});
+
+// ── Enrich ───────────────────────────────────────────────────────────────────
+// LLM-fills mnemonic + example sentences for each staged entry. Synchronous
+// at ~3-5s per word — the spinner is the user's only feedback because we
+// don't yet stream progress. Worth adding SSE later if batches grow.
+document.getElementById('enrich-btn').addEventListener('click', async () => {
+  const status = document.getElementById('enrich-status');
+  const btn = document.getElementById('enrich-btn');
+  btn.disabled = true;
+  status.innerHTML = '<span class="spinner"></span> Enriching… (~3-5s per word; this takes a minute)';
+  try {
+    const r = await fetch(`${API}/enrich`, { method: 'POST' });
+    if (!r.ok) throw new Error((await r.json()).detail);
+    const data = await r.json();
+    // Re-render the review table with the enriched entries so the user
+    // can verify/edit the freshly-generated content before append.
+    extractedEntries = data.entries || [];
+    renderTable(extractedEntries);
+    const errLine = data.failed
+      ? ` <span class="flag dup">${data.failed} failed</span>`
+      : '';
+    status.innerHTML = `<span class="msg ok">✓ enriched ${data.enriched}/${data.total}</span>` + errLine;
+  } catch (e) {
+    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// ── Append ───────────────────────────────────────────────────────────────────
+document.getElementById('append-btn').addEventListener('click', async () => {
+  const status = document.getElementById('append-status');
+  const btn = document.getElementById('append-btn');
+
+  // Pull lesson metadata from the form. Only included in the request when
+  // the user actually filled in number + label + title — partial entries
+  // would create malformed lessonMeta rows.
+  const lessonNum = parseInt(document.getElementById('lesson-num')?.value || '');
+  const label     = document.getElementById('lesson-label')?.value?.trim() || '';
+  const emoji     = document.getElementById('lesson-emoji')?.value?.trim() || '';
+  const title     = document.getElementById('lesson-title')?.value?.trim() || '';
+  const lessonMeta = (lessonNum && label && title)
+    ? { lessons: [lessonNum], label, emoji, title }
+    : null;
+
+  btn.disabled = true;
+  status.innerHTML = '<span class="spinner"></span> Appending…';
+  try {
+    const r = await fetch(`${API}/append`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(lessonMeta ? { lesson_meta: lessonMeta } : {}),
+    });
+    if (r.headers.get('content-disposition')?.includes('attachment')) {
+      const blob = await r.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'vocab_entries.js';
+      a.click();
+      status.innerHTML = `<span class="msg ok">✓ Downloaded vocab_entries.js — paste into _data.js manually</span>`;
+    } else {
+      if (!r.ok) throw new Error((await r.json()).detail);
+      const d = await r.json();
+      const parts = [`${d.appended} entries appended`];
+      if (d.examples_appended) parts.push(`${d.examples_appended} examples`);
+      if (d.lesson_meta_inserted) parts.push('lessonMeta row added');
+      const vb = d.vocab_blocks || {};
+      if (vb.new) parts.push(`${vb.new} new vocab block(s)`);
+      if (vb.existing) parts.push(`${vb.existing} extended block(s)`);
+      if (d.backup) parts.push(`backup at ${d.backup.split('/').pop()}`);
+      status.innerHTML = `<span class="msg ok">✓ ${parts.join(' · ')}</span>`;
+      document.getElementById('enrich-btn').disabled = true;
+      // Refresh lessonMeta cache so a follow-up batch immediately sees the
+      // newly-added lesson and pre-fills its label/title on number entry.
+      loadLessonMeta();
+    }
+  } catch (e) {
+    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+    btn.disabled = false;
+  }
+});
+
+// Load any existing staged entries on page load
+(async () => {
+  try {
+    const r = await fetch(`${API}/staging`);
+    const d = await r.json();
+    if (d.entries?.length) {
+      extractedEntries = d.entries;
+      renderTable(d.entries);
+      document.getElementById('enrich-btn').disabled = false;
+      document.getElementById('append-btn').disabled = false;
+      document.getElementById('stage-status').innerHTML =
+        `<span class="msg ok">${d.count} entries already staged</span>`;
+    }
+  } catch (_) {}
+})();
+</script>
+</body>
+</html>
