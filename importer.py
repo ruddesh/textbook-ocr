@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
 try:
     from dotenv import load_dotenv
@@ -42,24 +42,15 @@ STAGING_PATH = BASE_DIR / "staging.json"
 DATA_JS_PATH = Path(os.environ.get("DATA_JS_PATH", str(BASE_DIR.parent / "_data.js")))
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+# Used for /enrich (mnemonic + example generation) — strictly text in/out,
+# so any chat-capable Ollama model works.
 OLLAMA_TEXT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:14b-instruct")
+# Used for /extract — vision-language model reads the photo directly.
 OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "qwen2.5vl:7b")
 
-# Minimum Chinese characters PaddleOCR must find for Mode A to be trusted.
-# Real vocab pages typically have hundreds of CJK glyphs; if OCR found fewer
-# than ~30 either it's not a vocab page or OCR mostly failed. 5 was way too
-# lenient — it let stray page headers trigger "fast mode worked" on pages
-# where the actual table wasn't read at all.
-MIN_CHINESE_CHARS = 30
-
-# PaddleOCR confidence floor. 0.5 was permissive enough to keep cropped /
-# distorted glyphs that come back garbled. 0.7 drops obvious junk without
-# losing real words.
-OCR_CONF_MIN = 0.7
-
-# Max concurrent extractions per /extract request. Vision mode in particular
-# is heavy (~15-25s per image on Apple Silicon), so two or three in flight
-# keeps the GPU saturated without thrashing.
+# Max concurrent extractions per /extract request. Vision is heavy
+# (~8-15s per image on Apple Silicon), so two or three in flight keeps the
+# GPU saturated without thrashing.
 EXTRACT_CONCURRENCY = int(os.environ.get("EXTRACT_CONCURRENCY", "3"))
 
 # Resize photos before sending to the vision model. iPhone photos are
@@ -80,9 +71,6 @@ POS_TAXONOMY = (
     "N", "V", "Vs", "Vst", "Vi", "Vp", "Vaux", "V-sep",
     "Adv", "Conj", "Prep", "Det", "Ptc", "M", "Phrase", "Name", "Num",
 )
-
-_paddle_ocr = None
-_paddle_load_error: Optional[str] = None
 
 # OpenCC converter for Simplified → Traditional, lazy-loaded.
 _opencc_s2t = None
@@ -241,36 +229,8 @@ def _normalize_entry(entry: Dict) -> Dict:
 
 
 # ---------------------------------------------------------------------------
-# PaddleOCR (lazy load)
+# Extraction prompt (used for both /extract and the LLM enrichment pass)
 # ---------------------------------------------------------------------------
-
-def get_paddle():
-    global _paddle_ocr, _paddle_load_error
-    if _paddle_ocr is not None:
-        return _paddle_ocr
-    if _paddle_load_error:
-        return None
-    try:
-        from paddleocr import PaddleOCR
-        # lang="ch" handles Traditional + Simplified Chinese + English.
-        # use_textline_orientation replaces the deprecated use_angle_cls in v2.8+.
-        try:
-            _paddle_ocr = PaddleOCR(use_textline_orientation=True, lang="ch")
-        except TypeError:
-            # Older paddleocr API fallback
-            _paddle_ocr = PaddleOCR(use_angle_cls=True, lang="ch")
-        print("[paddle] PaddleOCR loaded.")
-    except Exception as e:
-        _paddle_load_error = str(e)
-        print(f"[paddle] Failed to load: {e}")
-    return _paddle_ocr
-
-
-# ---------------------------------------------------------------------------
-# Extraction helpers
-# ---------------------------------------------------------------------------
-
-_CHINESE_RE = re.compile(r"[\u4e00-\u9fff]")
 
 _EXTRACTION_PROMPT = """\
 Look at this Chinese language textbook vocabulary section.
@@ -291,89 +251,6 @@ If you are unsure about a field, make your best guess. Do not skip entries.
 Return only the JSON array. Example:
 [{"char":"你好","py":"nǐ hǎo","pos":"Phrase","meaning":"hello","lesson":1}]
 """
-
-
-def _ocr_extract_text(image_path: str) -> str:
-    """Run PaddleOCR on an image, return concatenated text lines.
-
-    PaddleOCR changed its return shape between 2.7 and 2.8:
-
-      Pre-2.8:  [[ [box, (text, conf)], ... ]]
-                   list of pages; each page a list of [box, (text, conf)] pairs
-      Post-2.8: [{"rec_texts": [...], "rec_scores": [...], ...}, ...]
-                   list of dict / OCRResult objects with parallel arrays
-
-    The previous parser only handled the old shape. On 2.8+ it crashed with
-    "string index out of range" because iterating the new dict yields its
-    string keys, and `line[1][1]` on a short key string raises immediately.
-    This handles both shapes plus an unknown future shape (logged + skipped).
-    """
-    ocr = get_paddle()
-    if ocr is None:
-        return ""
-
-    try:
-        # 2.8+ dropped the `cls` kwarg; 2.7 still needs it. Probe and adapt.
-        try:
-            result = ocr.ocr(image_path)
-        except TypeError:
-            result = ocr.ocr(image_path, cls=True)
-    except Exception as e:
-        print(f"[paddle] OCR call failed: {type(e).__name__}: {e}")
-        return ""
-
-    if not result:
-        return ""
-
-    lines: List[str] = []
-
-    def _add(text, conf) -> None:
-        if not text:
-            return
-        try:
-            c = float(conf) if conf is not None else 1.0
-        except (TypeError, ValueError):
-            c = 1.0
-        if c > OCR_CONF_MIN:
-            lines.append(str(text))
-
-    for page in result:
-        if page is None:
-            continue
-
-        # --- Shape A: PaddleOCR 2.8+ dict / OCRResult --------------------
-        texts = getattr(page, "rec_texts", None)
-        scores = getattr(page, "rec_scores", None)
-        if texts is None and isinstance(page, dict):
-            texts = page.get("rec_texts")
-            scores = page.get("rec_scores")
-        if texts is not None:
-            scores = scores if scores is not None else [1.0] * len(texts)
-            for t, s in zip(texts, scores):
-                _add(t, s)
-            continue
-
-        # --- Shape B: PaddleOCR ≤ 2.7 list of [box, (text, conf)] --------
-        if not isinstance(page, (list, tuple)):
-            # Unknown shape — log it once so we can adapt, then move on.
-            print(f"[paddle] unexpected page shape: {type(page).__name__}; "
-                  f"sample={str(page)[:120]!r}")
-            continue
-        for line in page:
-            if not isinstance(line, (list, tuple)) or len(line) < 2:
-                continue
-            pair = line[1]
-            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
-                _add(pair[0], pair[1])
-            elif isinstance(pair, dict):
-                _add(pair.get("text") or pair.get("transcription"),
-                     pair.get("score") or pair.get("confidence"))
-
-    return "\n".join(lines)
-
-
-def _count_chinese(text: str) -> int:
-    return len(_CHINESE_RE.findall(text))
 
 
 def _parse_json_response(raw: str) -> List[Dict]:
@@ -411,7 +288,11 @@ async def _ollama_text(prompt: str) -> str:
 
 
 async def _ollama_vision(image_b64: str) -> str:
-    """Send an image to Ollama qwen2-vl."""
+    """Send an image to qwen2.5vl and return the full reply (non-streaming).
+
+    Kept for any caller that doesn't care about progress events. Streaming
+    callers should use _ollama_vision_streaming instead.
+    """
     body = {
         "model": OLLAMA_VISION_MODEL,
         "messages": [{
@@ -428,140 +309,179 @@ async def _ollama_vision(image_b64: str) -> str:
         return r.json().get("message", {}).get("content", "")
 
 
-def _preprocess_image_bytes(content: bytes) -> bytes:
-    """Resize a raw image to VISION_MAX_DIM on its longest edge.
+async def _ollama_vision_streaming(image_b64: str, on_chunk):
+    """Send an image to qwen2.5vl with stream=true; call `on_chunk(text)`
+    for every chunk Ollama emits. Returns the fully-assembled reply string.
 
-    Returns the original bytes unchanged if Pillow isn't available or the
-    image is already small enough. iPhone photos are 12 MP — sending them
-    raw to the vision model wastes upload time + base64 expansion.
+    `on_chunk` is awaited so callers can push events out to clients without
+    buffering. Errors propagate normally — caller should wrap.
     """
+    body = {
+        "model": OLLAMA_VISION_MODEL,
+        "messages": [{
+            "role": "user",
+            "content": _EXTRACTION_PROMPT,
+            "images": [image_b64],
+        }],
+        "stream": True,
+        "options": {"temperature": 0.1, "num_predict": 2000},
+    }
+    parts: List[str] = []
+    async with httpx.AsyncClient(timeout=180.0) as client:
+        async with client.stream("POST", f"{OLLAMA_URL}/api/chat", json=body) as r:
+            r.raise_for_status()
+            # Ollama streams newline-delimited JSON objects, each shaped like:
+            #   {"message": {"content": "..."}, "done": false}
+            # — the final object carries "done": true with totals.
+            async for line in r.aiter_lines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                text = (obj.get("message") or {}).get("content") or ""
+                if text:
+                    parts.append(text)
+                    try:
+                        await on_chunk(text)
+                    except Exception:
+                        # A failed status push must not kill the extraction.
+                        pass
+                if obj.get("done"):
+                    break
+    return "".join(parts)
+
+
+# Register HEIC/HEIF opener with Pillow on import. iPhones default to
+# HEIC and qwen2.5vl can't decode it — we need to re-encode to JPEG
+# before sending. pillow-heif registers itself with PIL.Image so
+# Image.open() handles .heic transparently after this single call.
+_heif_registered = False
+def _ensure_heif():
+    global _heif_registered
+    if _heif_registered:
+        return
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+        _heif_registered = True
+    except ImportError:
+        # pillow-heif is optional at runtime — HEIC uploads will fail with
+        # a clean "Couldn't decode image" message from extract_endpoint.
+        pass
+
+
+def _preprocess_image_bytes(content: bytes) -> bytes:
+    """Open an uploaded image and return JPEG bytes sized for the vision model.
+
+    Three things happen here:
+      1. HEIC → JPEG. iPhone photos are HEIC by default and qwen2.5vl
+         can't decode that format directly. pillow-heif registers a
+         Pillow plugin so PIL.Image.open() handles it transparently.
+      2. Resize to VISION_MAX_DIM on the longest edge. iPhone photos
+         are 12 MP — sending them raw wastes upload time and vision tokens.
+      3. Always re-encode to JPEG (quality 88). Even if the source is
+         already small JPEG, we standardize the output. PNG-with-alpha
+         and HEIC both need conversion; JPEG-passthrough is fine since
+         the size win is marginal.
+    """
+    _ensure_heif()
     try:
         from PIL import Image
     except ImportError:
+        # No Pillow at all — pass bytes through and hope the model can read them.
         return content
     try:
         img = Image.open(io.BytesIO(content))
+        # Force load now so EXIF orientation is applied before we resize.
+        img.load()
+        # Apple photos carry EXIF orientation — auto-rotate or the vision
+        # model sees the image sideways.
+        try:
+            from PIL import ImageOps
+            img = ImageOps.exif_transpose(img)
+        except Exception:
+            pass
+        img = img.convert("RGB")
         w, h = img.size
         longest = max(w, h)
-        if longest <= VISION_MAX_DIM:
-            return content
-        scale = VISION_MAX_DIM / longest
-        new_size = (int(w * scale), int(h * scale))
-        img = img.convert("RGB")  # JPEG-safe (PNG with alpha would otherwise fail)
-        img = img.resize(new_size, Image.LANCZOS)
+        if longest > VISION_MAX_DIM:
+            scale = VISION_MAX_DIM / longest
+            img = img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=88)
         return buf.getvalue()
     except Exception as e:
-        print(f"[preprocess] resize failed, sending original: {e}")
-        return content
+        # Re-raise — the caller wraps this in a clean per-image error.
+        # Returning original bytes would land an undecodable HEIC at the
+        # vision model and the user wouldn't see what went wrong.
+        raise RuntimeError(f"image preprocessing failed: {e}") from e
 
 
 async def extract_vocab(
-    image_path: str, image_b64: str, mode: str,
+    image_b64: str,
 ) -> tuple[List[Dict], str, Dict]:
     """
-    Extract vocab entries from an image.
-    Returns (entries, mode_used, diag) where:
-      mode_used: "fast" or "vision" — which pipeline produced the entries.
-      diag:      step-by-step counters + a `note` field surfaced in the
-                 /extract response so silent failures (OCR found nothing,
-                 model returned empty JSON, etc.) are visible to the user.
+    Extract vocab entries from an image using the local vision-language model.
 
-    Behaviour change in this version: Auto mode now falls back to Vision
-    whenever Fast yields 0 entries, not just when OCR couldn't read enough
-    Chinese. Previously a "fast (0)" silent dud would never trigger fallback.
+    Returns (entries, mode_used, diag). `mode_used` is always "vision" now —
+    kept in the tuple for API stability with callers that already unpack
+    three values. `diag` carries reply-length + entries-found counters and
+    a human-readable `note` when extraction silently produced zero rows.
+
+    The OCR pipeline (PaddleOCR + Qwen text) was removed: on Apple Silicon
+    it was slower than the vision model AND less robust on angled / messy
+    photos. qwen2.5vl handles both cases.
     """
-    diag: Dict = {"mode_requested": mode}
+    diag: Dict = {}
+    raw = await _ollama_vision(image_b64)
+    diag["vision_reply_chars"] = len(raw or "")
+    entries = _parse_json_response(raw)
+    diag["vision_entries"] = len(entries)
+    print(f"[extract] qwen2.5vl produced {len(raw or '')} chars → {len(entries)} entries.")
+    if not entries:
+        diag["note"] = (
+            f"qwen2.5vl returned {len(raw or '')} chars of reply but 0 "
+            "parsed entries. Check that the photo is a vocabulary table "
+            "(not a prose page) and try cropping to the table only."
+        )
+    return entries, "vision", diag
 
-    # --- Vision-only path ----------------------------------------------------
-    if mode == "vision":
-        raw = await _ollama_vision(image_b64)
-        diag["vision_reply_chars"] = len(raw or "")
-        entries = _parse_json_response(raw)
-        diag["vision_entries"] = len(entries)
-        if not entries:
-            diag["note"] = f"qwen2.5vl returned {len(raw or '')} chars of reply but 0 parsed entries"
-        return entries, "vision", diag
 
-    # --- Fast / Auto: OCR + Qwen ---------------------------------------------
-    if mode in ("fast", "auto"):
-        ocr_text = _ocr_extract_text(image_path)
-        chinese_count = _count_chinese(ocr_text)
-        diag["ocr_chars"] = chinese_count
-        diag["ocr_preview"] = (ocr_text or "")[:80]
-        print(f"[extract] OCR yielded {len(ocr_text)} chars total, "
-              f"{chinese_count} Chinese · preview: {diag['ocr_preview']!r}")
+async def extract_vocab_streaming(image_b64: str, on_progress):
+    """Streaming variant of extract_vocab.
 
-        # If OCR caught enough Chinese, send it to Qwen.
-        fast_entries: List[Dict] = []
-        if chinese_count >= MIN_CHINESE_CHARS:
-            prompt = (
-                f"{_EXTRACTION_PROMPT}\n\n"
-                f"Here is the OCR text extracted from the page:\n\n{ocr_text}"
-            )
-            try:
-                raw = await _ollama_text(prompt)
-                diag["ollama_reply_chars"] = len(raw or "")
-                fast_entries = _parse_json_response(raw)
-                diag["fast_entries"] = len(fast_entries)
-                print(f"[extract] Qwen produced {len(raw or '')} chars → "
-                      f"{len(fast_entries)} entries.")
-            except Exception as e:
-                diag["fast_error"] = f"{type(e).__name__}: {e}"
-                print(f"[extract] Qwen call failed: {e}")
-        else:
-            diag["fast_skipped"] = (
-                f"OCR only found {chinese_count} Chinese chars "
-                f"(threshold {MIN_CHINESE_CHARS}); skipped Qwen"
-            )
-            print(f"[extract] {diag['fast_skipped']}")
+    `on_progress` is an async callback invoked with `(stage, info_dict)`:
+      stage="vision_chunk", info={"chars": <running total>}  — for each
+            chunk received from qwen2.5vl
+      stage="parsing"     , info={}
+      stage="normalizing" , info={}
 
-        if fast_entries:
-            return fast_entries, "fast", diag
+    Returns the same `(entries, "vision", diag)` tuple as `extract_vocab`.
+    Callers that don't want progress should use `extract_vocab` instead.
+    """
+    diag: Dict = {}
+    chars_so_far = [0]  # box so the closure can mutate
 
-        # Fast produced nothing. In Auto mode, fall back to Vision — this is
-        # the fix for the "fast (0)" silent dud: any zero-entry Fast result
-        # (low OCR yield OR empty Qwen reply OR Qwen error) now retries via
-        # qwen2.5vl. In Fast mode (user explicitly chose OCR-only), don't
-        # fall back; return [] + a helpful note instead.
-        if mode == "auto":
-            print("[extract] Fast yielded 0 entries — falling back to Vision.")
-            try:
-                raw = await _ollama_vision(image_b64)
-                diag["vision_reply_chars"] = len(raw or "")
-                entries = _parse_json_response(raw)
-                diag["vision_entries"] = len(entries)
-                if not entries:
-                    diag["note"] = (
-                        "Both Fast and Vision returned 0 entries. "
-                        "Check that the photo is a vocabulary table (not "
-                        "a prose page) and try cropping to the table only."
-                    )
-                return entries, "vision", diag
-            except Exception as e:
-                diag["vision_error"] = f"{type(e).__name__}: {e}"
-                diag["note"] = f"Fast yielded 0 and Vision fallback failed: {e}"
-                return [], "fast", diag
+    async def _chunk_cb(text):
+        chars_so_far[0] += len(text)
+        await on_progress("vision_chunk", {"chars": chars_so_far[0]})
 
-        # Pure Fast mode: explain why we returned empty.
-        if "fast_skipped" in diag:
-            diag["note"] = (
-                f"{diag['fast_skipped']}. PaddleOCR couldn't read the page "
-                "well — try the Vision or Auto mode instead."
-            )
-        elif diag.get("fast_entries") == 0:
-            diag["note"] = (
-                f"OCR found {chinese_count} Chinese chars but Qwen returned "
-                "0 structured entries. Try Vision mode for a direct read."
-            )
-        else:
-            diag["note"] = (
-                "Fast mode produced 0 entries. Try Vision mode instead."
-            )
-        return [], "fast", diag
-
-    return [], "fast", diag
+    raw = await _ollama_vision_streaming(image_b64, _chunk_cb)
+    await on_progress("parsing", {})
+    diag["vision_reply_chars"] = len(raw or "")
+    entries = _parse_json_response(raw)
+    diag["vision_entries"] = len(entries)
+    print(f"[extract] qwen2.5vl produced {len(raw or '')} chars → {len(entries)} entries.")
+    if not entries:
+        diag["note"] = (
+            f"qwen2.5vl returned {len(raw or '')} chars of reply but 0 "
+            "parsed entries. Check that the photo is a vocabulary table "
+            "(not a prose page) and try cropping to the table only."
+        )
+    return entries, "vision", diag
 
 
 # ---------------------------------------------------------------------------
@@ -569,26 +489,6 @@ async def extract_vocab(
 # ---------------------------------------------------------------------------
 
 app = FastAPI(title="Vocab Importer")
-
-
-# Pre-warm PaddleOCR on startup so the FIRST user request doesn't appear
-# to hang for 30-90s while paddlepaddle downloads its model weights and
-# loads them into memory. This runs in the background (asyncio task) so
-# the server still binds quickly and `/health` becomes available immediately
-# — clients see paddle_ok=false during the warm-up window and `true` once
-# the load finishes. Cheap to skip if PADDLE_WARMUP=0 is set.
-@app.on_event("startup")
-async def _prewarm_paddle():
-    if os.environ.get("PADDLE_WARMUP", "1") in ("0", "false", "no"):
-        return
-    import asyncio as _asyncio
-    def _load():
-        ok = get_paddle()
-        if ok is not None:
-            print("[startup] PaddleOCR pre-warmed and ready.")
-        elif _paddle_load_error:
-            print(f"[startup] PaddleOCR not loaded — Vision mode still works. ({_paddle_load_error})")
-    _asyncio.get_event_loop().run_in_executor(None, _load)
 
 
 @app.get("/")
@@ -600,7 +500,6 @@ def root():
 
 @app.get("/health")
 async def health():
-    paddle_ok = get_paddle() is not None
     vision_ok = False
     text_ok = False
     try:
@@ -621,8 +520,6 @@ async def health():
         pass
 
     return {
-        "paddle_ocr": paddle_ok,
-        "paddle_error": _paddle_load_error,
         "ollama_text": text_ok,
         "ollama_vision": vision_ok,
         "text_model": OLLAMA_TEXT_MODEL,
@@ -633,108 +530,210 @@ async def health():
     }
 
 
+def _sse(event_obj: Dict) -> bytes:
+    """Format a JSON object as one Server-Sent Event frame.
+
+    SSE spec: each event is `data: <line>\\n\\n`. We emit JSON in the data
+    field so the frontend just parses each frame as a single object.
+    """
+    return f"data: {json.dumps(event_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
 @app.post("/extract")
 async def extract_endpoint(
     images: List[UploadFile] = File(...),
-    mode: str = Form(default="auto"),
 ):
     """
-    Extract vocab from one or more images.
+    Extract vocab from images via qwen2.5vl. Returns Server-Sent Events
+    streaming progress so the UI can show what's happening per-photo
+    instead of staring at a generic spinner.
 
-    mode: "auto" | "fast" | "vision"
-    Returns: {"entries": [...], "mode_used": "...", "per_image": [...]}
+    Event types (`type` field on every frame):
+      batch_started   {total}
+      image_started   {filename, index, total}
+      image_progress  {filename, index, stage, chars?}  — stage is
+                      "preprocessing" | "vision_chunk" | "parsing" | "normalizing"
+      image_done      {filename, index, count, error, diag}
+      complete        {entries, total, duplicates, had_simplified,
+                       pinyin_corrected, per_image}
+      error           {message}   — fatal-only; per-image errors ride on
+                                     image_done with error != null
     """
-    if mode not in ("auto", "fast", "vision"):
-        raise HTTPException(400, detail="mode must be auto, fast, or vision")
-
     if not images:
         raise HTTPException(400, detail="No images uploaded.")
 
-    # Read all uploads up front (FastAPI's UploadFile.read is async).
-    # We can't bound this with the semaphore because by the time we'd
-    # enter the worker, the SpooledTemporaryFile may already be closed.
+    # Read all uploads up front (UploadFile is async + tied to the request).
     raw_uploads: List[Tuple[str, bytes]] = []
     for upload in images:
         content = await upload.read()
         raw_uploads.append((upload.filename or "img.jpg", content))
 
     sem = asyncio.Semaphore(EXTRACT_CONCURRENCY)
+    events: asyncio.Queue = asyncio.Queue()
 
-    async def _process_one(filename: str, content: bytes) -> Dict:
-        """Run extraction on a single image. Returns a per-image result dict
-        including any error string so the UI can show partial successes."""
-        suffix = Path(filename).suffix or ".jpg"
-        # Resize for vision; PaddleOCR is fine with originals.
-        vision_content = _preprocess_image_bytes(content)
+    async def _emit(event: Dict):
+        await events.put(event)
+
+    async def _process_one(filename: str, index: int) -> Dict:
+        """Run extraction on a single image, pushing progress events to the
+        queue as we go. Returns the per-image result dict."""
+        content = raw_uploads[index][1]
+        await _emit({"type": "image_started",
+                     "filename": filename, "index": index, "total": len(raw_uploads)})
+
+        # Preprocessing happens outside the semaphore — it's CPU work
+        # (HEIC decode + resize) and we want to overlap it with anything
+        # the GPU is doing for other images.
+        await _emit({"type": "image_progress", "filename": filename, "index": index,
+                     "stage": "preprocessing"})
+        try:
+            vision_content = _preprocess_image_bytes(content)
+        except Exception as e:
+            res = {"filename": filename, "entries": [], "count": 0,
+                   "error": f"Couldn't decode image: {type(e).__name__}: {e}",
+                   "diag": {}}
+            await _emit({"type": "image_done", **{k: v for k, v in res.items() if k != "entries"},
+                         "index": index})
+            return res
 
         async with sem:
-            tmp_path = None
             try:
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-                    tmp.write(content)  # OCR uses the full-res copy
-                    tmp_path = tmp.name
                 image_b64 = base64.b64encode(vision_content).decode("utf-8")
-                entries, mode_used, diag = await extract_vocab(tmp_path, image_b64, mode)
+
+                async def _on_progress(stage: str, info: Dict):
+                    await _emit({"type": "image_progress", "filename": filename,
+                                 "index": index, "stage": stage, **info})
+
+                entries, mode_used, diag = await extract_vocab_streaming(
+                    image_b64, _on_progress,
+                )
+                await _emit({"type": "image_progress", "filename": filename,
+                             "index": index, "stage": "normalizing"})
                 entries = [_normalize_entry(e) for e in entries if e.get("char")]
-                return {
-                    "filename": filename,
-                    "mode_used": mode_used,
-                    "entries": entries,
-                    "count": len(entries),
-                    "error": None,
-                    "diag": diag,
+                res = {
+                    "filename": filename, "mode_used": mode_used,
+                    "entries": entries, "count": len(entries),
+                    "error": None, "diag": diag,
                 }
             except httpx.ConnectError as e:
-                return {"filename": filename, "entries": [], "count": 0,
-                        "error": f"Can't reach Ollama at {OLLAMA_URL} ({e})", "diag": {}}
+                res = {"filename": filename, "entries": [], "count": 0,
+                       "error": f"Can't reach Ollama at {OLLAMA_URL} ({e})", "diag": {}}
             except Exception as e:
-                return {"filename": filename, "entries": [], "count": 0,
-                        "error": f"Extraction failed: {type(e).__name__}: {e}", "diag": {}}
-            finally:
-                if tmp_path:
-                    try: os.unlink(tmp_path)
-                    except OSError: pass
+                res = {"filename": filename, "entries": [], "count": 0,
+                       "error": f"Extraction failed: {type(e).__name__}: {e}", "diag": {}}
 
-    results = await asyncio.gather(*[_process_one(fn, c) for fn, c in raw_uploads])
+        # image_done carries everything except the raw entries (those go
+        # in the final `complete` event so the UI can render the table once).
+        done_evt = {"type": "image_done", "index": index, "filename": filename,
+                    "count": res["count"], "error": res["error"],
+                    "diag": res.get("diag") or {}}
+        if res.get("mode_used"):
+            done_evt["mode_used"] = res["mode_used"]
+        await _emit(done_evt)
+        return res
 
-    all_entries: List[Dict] = []
-    per_image = []
-    for res in results:
-        all_entries.extend(res.get("entries") or [])
-        per_image.append({
-            "filename": res["filename"],
-            "mode_used": res.get("mode_used"),
-            "count": res["count"],
-            "error": res["error"],
-            "diag": res.get("diag") or {},
+    async def event_stream():
+        # Kick off the batch.
+        yield _sse({"type": "batch_started", "total": len(raw_uploads)})
+
+        # Launch tasks; drain the event queue alongside them. Using
+        # asyncio.create_task lets us emit progress events the instant they
+        # land in the queue, even while other images are still working.
+        tasks = [
+            asyncio.create_task(_process_one(fn, i))
+            for i, (fn, _) in enumerate(raw_uploads)
+        ]
+        gather_task = asyncio.gather(*tasks, return_exceptions=True)
+
+        # Drain pattern: keep pulling from the queue until all tasks are
+        # done AND the queue is empty. A short timeout lets us check the
+        # done state without blocking forever on an empty queue.
+        while not gather_task.done() or not events.empty():
+            try:
+                evt = await asyncio.wait_for(events.get(), timeout=0.25)
+                yield _sse(evt)
+            except asyncio.TimeoutError:
+                # Heartbeat keeps proxies / browsers from killing the stream.
+                yield b": keepalive\n\n"
+
+        results = await gather_task
+
+        all_entries: List[Dict] = []
+        per_image: List[Dict] = []
+        for res in results:
+            if isinstance(res, Exception):
+                per_image.append({"filename": "?", "count": 0,
+                                  "error": f"task crashed: {res}", "diag": {}})
+                continue
+            all_entries.extend(res.get("entries") or [])
+            per_image.append({
+                "filename": res["filename"],
+                "mode_used": res.get("mode_used"),
+                "count": res["count"],
+                "error": res["error"],
+                "diag": res.get("diag") or {},
+            })
+
+        # Mark duplicates against existing _data.js + dedupe within this batch.
+        # Verbose logging — when the user reports "everything looks like a
+        # duplicate", server logs tell us whether _data.js already has those
+        # chars or the LLM is duplicating across photos.
+        known = _known_chars()
+        print(f"[dedupe] {len(all_entries)} new entries vs {len(known)} chars "
+              f"already in {DATA_JS_PATH.name}")
+        seen_in_batch: Set[str] = set()
+        already_in_data = []
+        repeated = []
+        for e in all_entries:
+            ch = e.get("char", "")
+            if not ch:
+                continue
+            if ch in known:
+                e["is_duplicate"] = True
+                e["duplicate_reason"] = "already in _data.js"
+                already_in_data.append(ch)
+            elif ch in seen_in_batch:
+                e["is_duplicate"] = True
+                e["duplicate_reason"] = "repeated in this batch"
+                repeated.append(ch)
+            seen_in_batch.add(ch)
+        if already_in_data:
+            preview = ", ".join(already_in_data[:10])
+            extra = f" (+{len(already_in_data) - 10} more)" if len(already_in_data) > 10 else ""
+            print(f"[dedupe] already in _data.js: {preview}{extra}")
+        if repeated:
+            print(f"[dedupe] repeated within batch: {', '.join(repeated)}")
+        if not already_in_data and not repeated:
+            print(f"[dedupe] no duplicates")
+
+        yield _sse({
+            "type": "complete",
+            "entries": all_entries,
+            "total": len(all_entries),
+            "duplicates": sum(1 for e in all_entries if e.get("is_duplicate")),
+            "had_simplified": sum(1 for e in all_entries if e.get("had_simplified")),
+            "pinyin_corrected": sum(1 for e in all_entries if e.get("py_was_changed")),
+            "per_image": per_image,
+            # Diagnostic context — surfaced in the UI so the user can see
+            # what the dedupe was actually checking against, and the
+            # breakdown between "in _data.js" vs "repeated in this batch".
+            "known_chars_count": len(known),
+            "data_js": str(DATA_JS_PATH),
+            "data_js_exists": DATA_JS_PATH.exists(),
+            "already_in_data": already_in_data,
+            "repeated_in_batch": repeated,
         })
 
-    # Mark duplicates against existing _data.js + dedupe within this batch
-    # (same char shown on two pages of one upload). The UI hides duplicates
-    # behind a toggle so the user can see they exist but doesn't re-import
-    # by mistake.
-    known = _known_chars()
-    seen_in_batch: Set[str] = set()
-    for e in all_entries:
-        ch = e.get("char", "")
-        if not ch:
-            continue
-        if ch in known:
-            e["is_duplicate"] = True
-            e["duplicate_reason"] = "already in _data.js"
-        elif ch in seen_in_batch:
-            e["is_duplicate"] = True
-            e["duplicate_reason"] = "repeated in this batch"
-        seen_in_batch.add(ch)
-
-    return {
-        "entries": all_entries,
-        "total": len(all_entries),
-        "duplicates": sum(1 for e in all_entries if e.get("is_duplicate")),
-        "had_simplified": sum(1 for e in all_entries if e.get("had_simplified")),
-        "pinyin_corrected": sum(1 for e in all_entries if e.get("py_was_changed")),
-        "per_image": per_image,
-    }
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            # Prevent buffering by intermediate proxies (nginx etc.). Won't
+            # matter on localhost but harmless to set.
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 _ENRICH_PROMPT_TEMPLATE = """\
@@ -1204,6 +1203,26 @@ async def append_to_data_js(payload: Optional[Dict] = None):
         "examples_blocks": {"existing": examples_existing, "new": examples_new},
         "data_js": str(DATA_JS_PATH),
         "backup": str(backup_path),
+    }
+
+
+@app.get("/known-chars")
+def get_known_chars():
+    """Debug endpoint — returns the set of vocab chars currently in _data.js.
+
+    The dedupe check during /extract compares against this set. When users
+    report "everything got flagged as duplicate," this is the first thing
+    to inspect: `curl localhost:7777/known-chars | jq` should match what
+    you'd expect to find in _data.js. If it's empty, the file isn't being
+    read (check DATA_JS_PATH env). If it contains the chars you just tried
+    to import, they really are already there.
+    """
+    chars = sorted(_known_chars())
+    return {
+        "data_js": str(DATA_JS_PATH),
+        "data_js_exists": DATA_JS_PATH.exists(),
+        "count": len(chars),
+        "chars": chars,
     }
 
 

@@ -48,16 +48,15 @@ fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
 pip install --upgrade pip wheel --quiet
-green "▶ Installing Python packages (PaddleOCR may take a few minutes)…"
+green "▶ Installing Python packages…"
 pip install -r requirements.txt
 
-# -- 4. Optional: pull qwen2-vl for vision fallback mode ----------------------
+# -- 4. Pull qwen2.5vl for vision extraction (required) ----------------------
 yellow ""
-yellow "Optional: pull qwen2.5vl:7b for vision fallback mode (~6GB)."
-yellow "This is only needed for messy/angled photos. Skip if you only have clean scans."
+yellow "The importer reads photos using qwen2.5vl:7b (~6GB). Required."
 yellow ""
-read -r -p "Pull qwen2-vl now? [y/N] " PULL_VISION
-if [[ "${PULL_VISION:-n}" =~ ^[Yy]$ ]]; then
+read -r -p "Pull qwen2.5vl now? [Y/n] " PULL_VISION
+if [[ ! "${PULL_VISION:-y}" =~ ^[Nn]$ ]]; then
   # Start Ollama temporarily if not running
   OLLAMA_STARTED=0
   if ! pgrep -qx ollama; then
@@ -84,7 +83,7 @@ if [[ "${PULL_VISION:-n}" =~ ^[Yy]$ ]]; then
     pkill -x ollama 2>/dev/null || true
   fi
 else
-  yellow "  Skipped. You can pull it later with: ollama pull qwen2.5vl:7b"
+  yellow "  Skipped. Pull it later with: ollama pull qwen2.5vl:7b"
 fi
 
 # -- 5. Make scripts executable ------------------------------------------------

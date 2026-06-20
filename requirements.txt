@@ -3,13 +3,13 @@ uvicorn[standard]>=0.27
 python-multipart>=0.0.9
 httpx>=0.27
 python-dotenv>=1.0
-paddleocr>=2.7
-paddlepaddle>=2.6
 # Pinyin ground truth — recompute from characters instead of trusting LLM output.
 pypinyin>=0.50
 # Trad/Simp detection + auto-conversion so we never land Simplified characters
-# in _data.js even if PaddleOCR or the vision model returns them.
+# in _data.js even if the vision model returns them.
 opencc-python-reimplemented>=0.1.7
-# Image resize before vision call — Pillow is also a paddleocr transitive,
-# but pinning it explicitly so import order is stable.
+# Image preprocessing — resize for the vision model + transparent JPEG re-encode.
 Pillow>=10.0
+# Open HEIC/HEIF images (iPhone default photo format). Registers a Pillow
+# plugin so Image.open() handles .heic the same way it handles .jpg.
+pillow-heif>=0.16

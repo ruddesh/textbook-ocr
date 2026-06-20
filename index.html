@@ -44,9 +44,7 @@
       border: none; border-radius: 50%; width: 18px; height: 18px; font-size: 11px; cursor: pointer;
       display: flex; align-items: center; justify-content: center; }
 
-    /* Mode selector */
-    .mode-row { display: flex; gap: 8px; margin-top: 14px; align-items: center; }
-    .mode-row label { font-size: 13px; color: var(--muted); }
+    /* POS dropdown in the review table reuses .mode-btn styling. */
     .mode-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
       border-radius: 6px; padding: 5px 14px; font-size: 13px; cursor: pointer; }
     .mode-btn.active { border-color: var(--accent); color: var(--accent); }
@@ -83,6 +81,30 @@
     .msg.err { background: rgba(248,113,113,.12); color: var(--bad); }
 
     .empty-state { text-align: center; padding: 40px; color: var(--muted); font-size: 14px; }
+
+    /* Per-image progress panel — shown while /extract streams events. Gives
+       the user real-time insight into what the vision model is doing
+       instead of a generic spinner. */
+    .progress-panel { background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 12px 14px; margin-top: 12px; }
+    .progress-panel-title { font-size: 11px; text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; font-weight: 600;
+      display: flex; gap: 8px; align-items: center; }
+    .progress-row { display: flex; gap: 10px; align-items: center;
+      padding: 6px 0; border-top: 1px solid var(--border); font-size: 13px; }
+    .progress-row:first-of-type { border-top: none; }
+    .progress-row .icon { width: 18px; text-align: center; }
+    .progress-row .name { flex: 1; color: var(--text); overflow: hidden;
+      text-overflow: ellipsis; white-space: nowrap; }
+    .progress-row .stage { color: var(--muted); font-size: 12px; }
+    .progress-row .stage.done { color: var(--good); }
+    .progress-row .stage.error { color: var(--bad); }
+    .progress-row .bar-wrap { width: 80px; height: 6px; background: var(--bg);
+      border-radius: 3px; overflow: hidden; }
+    .progress-row .bar { height: 100%; background: var(--accent);
+      width: 0; transition: width 0.18s linear; }
+    .progress-row .bar.done { background: var(--good); width: 100% !important; }
+    .progress-row .bar.error { background: var(--bad); width: 100% !important; }
 
     /* Per-row flag pills: surface what _normalize_entry changed so the user
        knows which fields to double-check before staging. */
@@ -141,16 +163,10 @@
     <div id="dropzone">
       <div style="font-size:32px">📷</div>
       <div style="margin-top:8px;font-weight:600">Drop textbook photos here</div>
-      <p>or click to select files · JPG, PNG, WEBP</p>
-      <input type="file" id="file-input" accept="image/*" multiple />
+      <p>or click to select files · JPG, PNG, WEBP, HEIC</p>
+      <input type="file" id="file-input" accept="image/*,.heic,.heif" multiple />
     </div>
     <div class="thumbnails" id="thumbnails"></div>
-    <div class="mode-row">
-      <label>Mode:</label>
-      <button class="mode-btn active" data-mode="auto">Auto</button>
-      <button class="mode-btn" data-mode="fast">Fast (OCR + Qwen2.5)</button>
-      <button class="mode-btn" data-mode="vision">Vision (qwen2-vl)</button>
-    </div>
     <div class="action-row" style="margin-top:16px">
       <button class="primary" id="extract-btn" disabled>Extract Vocab</button>
       <span id="extract-status"></span>
@@ -204,7 +220,6 @@
 const API = '';
 let selectedFiles = [];
 let extractedEntries = [];
-let selectedMode = 'auto';
 let lessonMetaByNumber = {};   // populated from /lesson-meta on boot
 
 // ── Lesson metadata cache ────────────────────────────────────────────────────
@@ -228,17 +243,10 @@ async function loadStatus() {
     const row = document.getElementById('status-row');
     row.innerHTML = '';
     const chips = [
-      { label: `PaddleOCR: ${d.paddle_ocr ? 'ready' : 'not available'}`, ok: d.paddle_ocr,
-        // Surface a remediation hint on hover if Paddle failed to load.
-        // paddlepaddle wheel builds are notoriously fragile on Apple Silicon;
-        // Vision-only mode works fine without it.
-        title: d.paddle_ocr ? '' : (d.paddle_error
-          ? `Load failed: ${d.paddle_error}. Try \`pip install paddlepaddle==2.6.2\` in .venv, or use Vision mode.`
-          : 'Run setup.sh and check the .venv is activated.') },
+      { label: `qwen2.5vl (vision): ${d.ollama_vision ? 'ready' : 'not pulled'}`, ok: d.ollama_vision,
+        title: d.ollama_vision ? `Used to read each photo: ${d.vision_model}` : `Pull with: ollama pull ${d.vision_model || 'qwen2.5vl:7b'}` },
       { label: `Qwen2.5 (text): ${d.ollama_text ? 'ready' : 'not found'}`, ok: d.ollama_text,
-        title: d.ollama_text ? '' : `Pull with: ollama pull ${d.text_model || 'qwen2.5:14b-instruct'}` },
-      { label: `qwen2.5vl (vision): ${d.ollama_vision ? 'ready' : 'not pulled'}`, ok: d.ollama_vision, warn: !d.ollama_vision,
-        title: d.ollama_vision ? '' : `Pull with: ollama pull ${d.vision_model || 'qwen2.5vl:7b'} (optional — Vision mode only).` },
+        title: d.ollama_text ? `Used for /enrich (mnemonics + examples): ${d.text_model}` : `Pull with: ollama pull ${d.text_model || 'qwen2.5:14b-instruct'} (optional — only needed for Enrich step).` },
       { label: `_data.js: ${d.data_js_exists ? `found · ${d.known_chars || 0} chars` : 'not found'}`, ok: d.data_js_exists,
         title: d.data_js_exists ? `Dedupe checks against ${d.known_chars || 0} existing entries.` : `Looked at: ${d.data_js}` },
     ];
@@ -271,74 +279,262 @@ dropzone.addEventListener('drop', e => {
 });
 fileInput.addEventListener('change', () => addFiles([...fileInput.files]));
 
+// Build a placeholder thumbnail for formats the browser can't decode
+// inline (mainly HEIC — Safari renders it, Chrome/Firefox can't). Server
+// will convert to JPEG during preprocessing, so this is purely cosmetic.
+function _heicPlaceholder(filename) {
+  const div = document.createElement('div');
+  div.style.cssText = 'width:90px;height:90px;border-radius:8px;border:1px solid var(--border);background:var(--panel2);display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--muted);font-size:10px;text-align:center;padding:6px;box-sizing:border-box;';
+  div.innerHTML = `<div style="font-size:22px">🖼️</div><div style="margin-top:4px;word-break:break-all;line-height:1.2;">${filename.length > 24 ? filename.slice(0,11) + '…' + filename.slice(-10) : filename}</div>`;
+  return div;
+}
+
 function addFiles(files) {
-  files.filter(f => f.type.startsWith('image/')).forEach(f => {
+  // Some browsers (Safari) set type to image/heic; others (Chrome on macOS
+  // file dialog) leave .heic files with empty type. Accept by extension too.
+  const isImage = (f) => f.type.startsWith('image/') || /\.(heic|heif)$/i.test(f.name);
+
+  files.filter(isImage).forEach(f => {
     if (selectedFiles.find(x => x.name === f.name && x.size === f.size)) return;
     selectedFiles.push(f);
     const div = document.createElement('div');
     div.className = 'thumb';
-    const img = document.createElement('img');
-    img.src = URL.createObjectURL(f);
+
+    const isHeic = /\.(heic|heif)$/i.test(f.name) || f.type === 'image/heic' || f.type === 'image/heif';
+    if (isHeic) {
+      // Skip the <img> attempt entirely — Chrome/Firefox would render a
+      // broken icon. Show a styled placeholder with the filename instead.
+      div.appendChild(_heicPlaceholder(f.name));
+    } else {
+      const img = document.createElement('img');
+      img.src = URL.createObjectURL(f);
+      // Cleanup: if the browser still can't decode it, swap in the placeholder.
+      img.onerror = () => { img.remove(); div.insertBefore(_heicPlaceholder(f.name), div.firstChild); };
+      div.appendChild(img);
+    }
+
     const rm = document.createElement('button');
     rm.className = 'remove'; rm.textContent = '×';
     rm.onclick = () => { selectedFiles = selectedFiles.filter(x => x !== f); div.remove(); updateExtractBtn(); };
-    div.appendChild(img); div.appendChild(rm);
+    div.appendChild(rm);
     thumbnails.appendChild(div);
   });
   updateExtractBtn();
 }
 function updateExtractBtn() { extractBtn.disabled = selectedFiles.length === 0; }
 
-// ── Mode selector ────────────────────────────────────────────────────────────
-document.querySelectorAll('.mode-btn').forEach(btn => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    selectedMode = btn.dataset.mode;
-  });
-});
+// ── SSE event parser ─────────────────────────────────────────────────────────
+// `fetch` doesn't have EventSource built-in for POST, so we read the body
+// as a stream and split on the SSE delimiter ourselves. Each SSE frame
+// looks like:  data: <json>\n\n  — possibly chunked across reads.
+async function* readSSE(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    // Frames end with \n\n. Anything after the last \n\n is partial — leave
+    // it in the buffer for the next read.
+    let sep;
+    while ((sep = buffer.indexOf('\n\n')) !== -1) {
+      const frame = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      // Each frame may have multiple `data:` lines per SSE spec, but our
+      // server emits one JSON payload per frame.
+      const lines = frame.split('\n');
+      const dataLines = lines.filter(l => l.startsWith('data:'));
+      if (!dataLines.length) continue;   // keepalive / comment frame
+      const payload = dataLines.map(l => l.slice(5).trimStart()).join('\n');
+      try {
+        yield JSON.parse(payload);
+      } catch (e) {
+        console.warn('SSE parse failed:', payload.slice(0, 120));
+      }
+    }
+  }
+}
+
+// ── Progress panel rendering ─────────────────────────────────────────────────
+// One row per image. The model emits chunks asynchronously, so we keep
+// running char counts on each row + animate a bar based on how close we
+// are to the expected ~2000-char ceiling (Ollama's num_predict).
+const VISION_EXPECTED_CHARS = 1800;  // rough; long pages can exceed
+function renderProgressPanel(total) {
+  const status = document.getElementById('extract-status');
+  status.innerHTML = `
+    <div class="progress-panel" id="progress-panel">
+      <div class="progress-panel-title">
+        <span class="spinner"></span>
+        <span>Extracting ${total} ${total === 1 ? 'image' : 'images'}…</span>
+      </div>
+      <div id="progress-rows"></div>
+    </div>`;
+}
+function ensureProgressRow(index, filename) {
+  const rows = document.getElementById('progress-rows');
+  let row = document.getElementById(`prog-${index}`);
+  if (!row) {
+    row = document.createElement('div');
+    row.id = `prog-${index}`;
+    row.className = 'progress-row';
+    row.innerHTML = `
+      <span class="icon">📷</span>
+      <span class="name">${esc(filename)}</span>
+      <span class="stage">queued…</span>
+      <span class="bar-wrap"><span class="bar"></span></span>`;
+    rows.appendChild(row);
+  }
+  return row;
+}
+function updateProgressRow(index, filename, opts) {
+  const row = ensureProgressRow(index, filename);
+  const stage = row.querySelector('.stage');
+  const bar = row.querySelector('.bar');
+  const icon = row.querySelector('.icon');
+  if (opts.stageText)   stage.textContent = opts.stageText;
+  if (opts.stageClass)  { stage.className = 'stage ' + opts.stageClass; }
+  if (opts.barClass)    bar.classList.add(opts.barClass);
+  if (opts.barWidth != null) bar.style.width = `${Math.max(0, Math.min(100, opts.barWidth))}%`;
+  if (opts.icon)        icon.textContent = opts.icon;
+}
+
+// Map a server-side stage label to a friendly progress line + width.
+function stageToProgress(stage, info) {
+  switch (stage) {
+    case 'preprocessing':
+      return { text: 'preprocessing (HEIC→JPEG, resize, EXIF)', width: 8 };
+    case 'vision_chunk': {
+      const chars = info.chars || 0;
+      // Linear ramp from 10% to 92%, capped — never let it claim done early.
+      const pct = 10 + Math.min(82, (chars / VISION_EXPECTED_CHARS) * 82);
+      return { text: `qwen2.5vl reading… ${chars} chars`, width: pct };
+    }
+    case 'parsing':
+      return { text: 'parsing JSON response', width: 95 };
+    case 'normalizing':
+      return { text: 'normalizing (Trad-only, POS, pinyin)', width: 98 };
+    default:
+      return { text: stage, width: null };
+  }
+}
 
 // ── Extract ──────────────────────────────────────────────────────────────────
 extractBtn.addEventListener('click', async () => {
   if (!selectedFiles.length) return;
   const status = document.getElementById('extract-status');
   extractBtn.disabled = true;
-  status.innerHTML = '<span class="spinner"></span> Extracting…';
+  renderProgressPanel(selectedFiles.length);
 
   const form = new FormData();
   selectedFiles.forEach(f => form.append('images', f));
-  form.append('mode', selectedMode);
 
+  let completed = null;     // payload from the final "complete" event
   try {
     const r = await fetch(`${API}/extract`, { method: 'POST', body: form });
-    if (!r.ok) { const e = await r.json(); throw new Error(e.detail || r.statusText); }
-    const data = await r.json();
-    extractedEntries = data.entries || [];
-    const perImage = data.per_image || [];
-    const successes = perImage.filter(p => !p.error);
-    const failures  = perImage.filter(p =>  p.error);
-    const modeInfo = successes.map(p => `${p.filename}: ${p.mode_used} (${p.count})`).join(', ');
+    if (!r.ok) {
+      // Server returned an error before opening the stream — body is JSON.
+      const e = await r.json().catch(() => ({}));
+      throw new Error(e.detail || r.statusText || `HTTP ${r.status}`);
+    }
+    if (!r.body) throw new Error('No streaming body — browser too old?');
+
+    for await (const evt of readSSE(r)) {
+      switch (evt.type) {
+        case 'batch_started':
+          // Pre-create one row per upload so the user sees the whole queue
+          // before any image starts. Filenames come from the upload list.
+          selectedFiles.forEach((f, i) =>
+            updateProgressRow(i, f.name, { stageText: 'queued…' }));
+          break;
+        case 'image_started':
+          updateProgressRow(evt.index, evt.filename,
+            { icon: '⏳', stageText: 'starting…', barWidth: 4 });
+          break;
+        case 'image_progress': {
+          const p = stageToProgress(evt.stage, evt);
+          updateProgressRow(evt.index, evt.filename,
+            { stageText: p.text, barWidth: p.width });
+          break;
+        }
+        case 'image_done':
+          if (evt.error) {
+            updateProgressRow(evt.index, evt.filename, {
+              icon: '✗', stageText: evt.error, stageClass: 'error', barClass: 'error',
+            });
+          } else if (evt.count === 0 && evt.diag?.note) {
+            // Succeeded but produced nothing — warn but don't mark error.
+            updateProgressRow(evt.index, evt.filename, {
+              icon: '⚠', stageText: `0 entries — ${evt.diag.note.slice(0, 80)}`,
+              stageClass: 'error', barClass: 'error',
+            });
+          } else {
+            updateProgressRow(evt.index, evt.filename, {
+              icon: '✓', stageText: `${evt.count} entries`,
+              stageClass: 'done', barClass: 'done',
+            });
+          }
+          break;
+        case 'complete':
+          completed = evt;
+          break;
+        case 'error':
+          throw new Error(evt.message || 'extract failed');
+      }
+    }
+    if (!completed) throw new Error('Stream ended without a complete event');
+
+    // Final summary line + render the review table.
+    extractedEntries = completed.entries || [];
     const fixes = [];
-    if (data.duplicates)       fixes.push(`<span class="flag dup">${data.duplicates} dup</span>`);
-    if (data.had_simplified)   fixes.push(`<span class="flag simp">${data.had_simplified} simp→trad</span>`);
-    if (data.pinyin_corrected) fixes.push(`<span class="flag pyfix">${data.pinyin_corrected} pinyin fixed</span>`);
-    const successLine = successes.length
-      ? `<span class="msg ok">✓ ${extractedEntries.length} entries from ${successes.length}/${perImage.length} images${modeInfo ? ' · ' + modeInfo : ''}</span>`
-      : '';
-    const failureLines = failures.map(p =>
-      `<div class="msg err" style="margin-top:6px">✗ ${esc(p.filename)}: ${esc(p.error)}</div>`).join('');
-    // Surface diag.note when an image succeeded the call but yielded 0
-    // entries. This is the fix for the silent "fast (0)" — the server
-    // now explains WHY (e.g. "OCR found 12 chars, threshold 30 — try
-    // Vision mode") so the user doesn't have to scrape server logs.
-    const noteLines = perImage
-      .filter(p => !p.error && p.count === 0 && p.diag?.note)
-      .map(p => `<div class="msg" style="margin-top:6px;background:rgba(251,191,36,.12);color:var(--warn)">⚠ ${esc(p.filename)}: ${esc(p.diag.note)}</div>`)
-      .join('');
-    status.innerHTML = successLine + (fixes.length ? ' ' + fixes.join(' ') : '') + failureLines + noteLines;
+    if (completed.duplicates) {
+      // Break down the duplicate count so the user can see WHY entries
+      // were flagged. Hover shows the actual chars matched.
+      const already = (completed.already_in_data || []).length;
+      const repeated = (completed.repeated_in_batch || []).length;
+      const breakdown = [];
+      if (already)  breakdown.push(`${already} already in _data.js`);
+      if (repeated) breakdown.push(`${repeated} repeated in batch`);
+      const tooltip = breakdown.join(' · ') + (completed.already_in_data?.length
+        ? `\nIn _data.js: ${completed.already_in_data.slice(0, 30).join(', ')}${completed.already_in_data.length > 30 ? '…' : ''}`
+        : '') + (completed.repeated_in_batch?.length
+        ? `\nRepeated: ${completed.repeated_in_batch.join(', ')}`
+        : '');
+      fixes.push(`<span class="flag dup" title="${esc(tooltip)}">${completed.duplicates} dup (${breakdown.join(' · ')})</span>`);
+    }
+    if (completed.had_simplified)   fixes.push(`<span class="flag simp">${completed.had_simplified} simp→trad</span>`);
+    if (completed.pinyin_corrected) fixes.push(`<span class="flag pyfix">${completed.pinyin_corrected} pinyin fixed</span>`);
+    const successes = (completed.per_image || []).filter(p => !p.error);
+    // Surface what dedupe was actually checking against — when the user
+    // expects "all new" but sees lots of dupes, this immediately tells
+    // them whether the importer is reading the right _data.js.
+    const dedupeContext = completed.data_js_exists
+      ? ` · dedupe vs ${completed.known_chars_count || 0} chars in ${completed.data_js?.split('/').pop() || '_data.js'}`
+      : ` · dedupe disabled (_data.js not found at ${completed.data_js})`;
+    const summary = `<span class="msg ok">✓ ${extractedEntries.length} entries from ${successes.length}/${(completed.per_image||[]).length} images${dedupeContext}</span>`;
+    const panel = document.getElementById('progress-panel');
+    if (panel) {
+      panel.querySelector('.progress-panel-title').innerHTML =
+        `<span style="color:var(--good)">●</span> Done — ${extractedEntries.length} entries`;
+    }
+    // Append summary below the progress panel.
+    const summaryEl = document.createElement('div');
+    summaryEl.style.cssText = 'margin-top:10px';
+    summaryEl.innerHTML = summary + (fixes.length ? ' ' + fixes.join(' ') : '');
+    status.appendChild(summaryEl);
     renderTable(extractedEntries);
   } catch (e) {
-    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+    const panel = document.getElementById('progress-panel');
+    if (panel) {
+      panel.querySelector('.progress-panel-title').innerHTML =
+        `<span style="color:var(--bad)">●</span> Failed`;
+    }
+    const errEl = document.createElement('div');
+    errEl.className = 'msg err';
+    errEl.style.cssText = 'margin-top:10px';
+    errEl.textContent = `Error: ${e.message}`;
+    status.appendChild(errEl);
   } finally {
     extractBtn.disabled = false;
   }
