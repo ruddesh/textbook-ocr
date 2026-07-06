@@ -115,6 +115,7 @@
     .flag.simp   { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid var(--warn); }
     .flag.pyfix  { background: rgba(125,211,252,.10); color: var(--accent); border: 1px solid var(--accent); }
     .flag.posfix { background: rgba(251,191,36,.15); color: var(--warn); border: 1px solid var(--warn); }
+    .flag.enrich-pill:not(.dup) { background: rgba(74,222,128,.15); color: var(--good); border: 1px solid var(--good); }
     tr.is-duplicate td { opacity: 0.45; }
     tr.is-duplicate.hidden-dup { display: none; }
     .review-controls { display: flex; gap: 14px; align-items: center;
@@ -182,6 +183,7 @@
     <div class="action-row" id="review-actions" style="display:none">
       <button class="secondary" id="add-row-btn">+ Add Row</button>
       <button class="primary" id="stage-btn">Stage Entries</button>
+      <button class="secondary" id="save-staging-btn" disabled style="margin-left:8px">Save staging</button>
       <span id="stage-status"></span>
     </div>
   </div>
@@ -190,9 +192,12 @@
   <div class="card">
     <div class="card-title">3 — Enrich (optional)</div>
     <p style="color:var(--muted);font-size:13px;margin-bottom:14px">
-      Auto-generate <code>mnemonic</code> radical hints + an example sentence for each
-      staged word using local Qwen2.5. ~3-5 seconds per word. New entries without this
-      step look bare next to existing curriculum data.
+      For each staged word, the local Qwen2.5 model generates:
+      <strong>mnemonic</strong> (radical/component breakdown with memory tips) and
+      <strong>example sentence</strong> (zh + pinyin + English). These fill the flashcard
+      detail panel in the study app. ~3–5 s per word — progress is shown live.
+      Skippable: entries without enrichment still append correctly, they just won't
+      have a mnemonic or example in the study UI.
     </p>
     <div class="action-row">
       <button class="primary" id="enrich-btn" disabled>Enrich Staged Entries</button>
@@ -648,9 +653,9 @@ function renderTable(entries) {
   lessonNumEl.addEventListener('input', refreshLessonHint);
   refreshLessonHint();
 
-  // Apply lesson number → fills the lesson cell on every row (only blanks,
-  // so manually-set values are preserved). The full metadata travels with
-  // /append, not on the row data itself.
+  // Apply lesson number → overrides the lesson cell on EVERY row.
+  // The user explicitly typed a number and clicked Apply — they want
+  // all rows set to that lesson, not just the blank ones.
   const applyBtn = document.getElementById('apply-lesson-num');
   if (applyBtn) {
     applyBtn.addEventListener('click', () => {
@@ -658,7 +663,7 @@ function renderTable(entries) {
       if (!n) return;
       tbody.querySelectorAll('tr').forEach(tr => {
         const cell = tr.querySelectorAll('td')[4];
-        if (cell && !cell.textContent.trim()) cell.textContent = String(n);
+        if (cell) cell.textContent = String(n);
       });
     });
   }
@@ -701,6 +706,16 @@ document.getElementById('add-row-btn').addEventListener('click', () => {
   tbody.appendChild(makeRow({ char:'', py:'', pos:'Phrase', meaning:'', lesson:null }, Date.now()));
 });
 
+// Read a contenteditable cell's text without including any flag pill text.
+// Pills (.flag spans) are rendered inside the cell for visual context but
+// must not bleed into the actual field value when staging.
+function cellText(td) {
+  if (!td) return '';
+  const clone = td.cloneNode(true);
+  clone.querySelectorAll('.flag').forEach(el => el.remove());
+  return clone.textContent.trim();
+}
+
 function collectEntries() {
   const tbody = document.getElementById('vocab-tbody');
   if (!tbody) return [];
@@ -708,8 +723,8 @@ function collectEntries() {
     const cells = tr.querySelectorAll('td');
     const lesson = cells[4]?.textContent.trim();
     return {
-      char: cells[0]?.textContent.trim() || '',
-      py: cells[1]?.textContent.trim() || '',
+      char: cellText(cells[0]),
+      py: cellText(cells[1]),
       pos: cells[2]?.querySelector('select')?.value || '',
       meaning: cells[3]?.textContent.trim() || '',
       lesson: lesson ? parseInt(lesson) || null : null,
@@ -719,6 +734,10 @@ function collectEntries() {
 }
 
 // ── Stage ────────────────────────────────────────────────────────────────────
+// After staging, reload the full staging.json back into the review table.
+// This shows the merged set (prior batches + current batch) so the user
+// can delete bad rows or edit entries before enriching/appending.
+// A second "Save staging" button (injected below) lets them write edits back.
 document.getElementById('stage-btn').addEventListener('click', async () => {
   const entries = collectEntries();
   const status = document.getElementById('stage-status');
@@ -730,35 +749,131 @@ document.getElementById('stage-btn').addEventListener('click', async () => {
     });
     if (!r.ok) throw new Error((await r.json()).detail);
     const data = await r.json();
-    status.innerHTML = `<span class="msg ok">✓ staged · ${data.count} total entries in staging</span>`;
+
+    // Save lesson form values — renderTable() recreates that DOM, wiping them.
+    const savedLesson = { num: '', label: '', emoji: '', title: '' };
+    const elNum   = document.getElementById('lesson-num');
+    const elLabel = document.getElementById('lesson-label');
+    const elEmoji = document.getElementById('lesson-emoji');
+    const elTitle = document.getElementById('lesson-title');
+    if (elNum)   savedLesson.num   = elNum.value;
+    if (elLabel) savedLesson.label = elLabel.value;
+    if (elEmoji) savedLesson.emoji = elEmoji.value;
+    if (elTitle) savedLesson.title = elTitle.value;
+
+    // Reload staging.json into the table so the user sees the full merged set.
+    const sr = await fetch(`${API}/staging`);
+    const sd = await sr.json();
+    extractedEntries = sd.entries || [];
+    renderTable(extractedEntries);
+
+    // Restore lesson form values after renderTable() rebuilt the DOM.
+    const rNum   = document.getElementById('lesson-num');
+    const rLabel = document.getElementById('lesson-label');
+    const rEmoji = document.getElementById('lesson-emoji');
+    const rTitle = document.getElementById('lesson-title');
+    if (rNum   && savedLesson.num)   rNum.value   = savedLesson.num;
+    if (rLabel && savedLesson.label) rLabel.value = savedLesson.label;
+    if (rEmoji && savedLesson.emoji) rEmoji.value = savedLesson.emoji;
+    if (rTitle && savedLesson.title) rTitle.value = savedLesson.title;
+
+    const newCount = sd.count;
+    const addedCount = entries.length;
+    const priorCount = newCount - addedCount;
+    const note = priorCount > 0
+      ? ` (merged with ${priorCount} previously staged)`
+      : '';
+    status.innerHTML =
+      `<span class="msg ok">✓ staged · ${newCount} total in staging${note} — review the table below, then delete any unwanted rows and click <strong>Save staging</strong> before enriching</span>`;
+
     document.getElementById('enrich-btn').disabled = false;
     document.getElementById('append-btn').disabled = false;
+    document.getElementById('save-staging-btn').disabled = false;
+  } catch (e) {
+    status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
+  }
+});
+
+// "Save staging" — writes the current table state back to staging.json with
+// replace:true, overwriting whatever was there. Used after the user deletes
+// unwanted rows from the merged view that loads after staging.
+document.getElementById('save-staging-btn').addEventListener('click', async () => {
+  const entries = collectEntries();
+  const status = document.getElementById('stage-status');
+  try {
+    const r = await fetch(`${API}/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries, replace: true }),
+    });
+    if (!r.ok) throw new Error((await r.json()).detail);
+    const data = await r.json();
+    status.innerHTML = `<span class="msg ok">✓ staging saved · ${data.count} entries</span>`;
   } catch (e) {
     status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
   }
 });
 
 // ── Enrich ───────────────────────────────────────────────────────────────────
-// LLM-fills mnemonic + example sentences for each staged entry. Synchronous
-// at ~3-5s per word — the spinner is the user's only feedback because we
-// don't yet stream progress. Worth adding SSE later if batches grow.
+// LLM-fills mnemonic + example sentences for each staged entry via SSE.
+// ~3-5s per word. Streams progress so the UI shows which word is being
+// processed and marks rows done as each one completes.
 document.getElementById('enrich-btn').addEventListener('click', async () => {
   const status = document.getElementById('enrich-status');
   const btn = document.getElementById('enrich-btn');
   btn.disabled = true;
-  status.innerHTML = '<span class="spinner"></span> Enriching… (~3-5s per word; this takes a minute)';
+
+  let completed = null;
   try {
     const r = await fetch(`${API}/enrich`, { method: 'POST' });
-    if (!r.ok) throw new Error((await r.json()).detail);
-    const data = await r.json();
-    // Re-render the review table with the enriched entries so the user
-    // can verify/edit the freshly-generated content before append.
-    extractedEntries = data.entries || [];
+    if (!r.ok) throw new Error(((await r.json().catch(()=>({}))).detail) || r.statusText);
+    if (!r.body) throw new Error('No streaming body');
+
+    for await (const evt of readSSE(r)) {
+      switch (evt.type) {
+        case 'started':
+          status.innerHTML = `<span class="spinner"></span> Enriching ${evt.to_enrich} of ${evt.total} entries…`;
+          break;
+        case 'enriching':
+          status.innerHTML =
+            `<span class="spinner"></span> Enriching <strong>${esc(evt.char)}</strong> ` +
+            `(${evt.done + 1}/${evt.total})…`;
+          break;
+        case 'entry_done': {
+          // Mark the matching table row so the user can see progress.
+          const tr = document.querySelector(`#vocab-tbody tr[data-idx="${evt.index}"]`);
+          if (tr) {
+            const charCell = tr.querySelector('td.char-cell');
+            if (charCell) {
+              // Remove any existing enrich pill before adding fresh one.
+              charCell.querySelectorAll('.enrich-pill').forEach(el => el.remove());
+              const pill = document.createElement('span');
+              pill.className = evt.ok
+                ? 'flag enrich-pill'
+                : 'flag dup enrich-pill';
+              pill.title = evt.ok
+                ? 'mnemonic + example generated'
+                : (evt.error || 'enrich failed');
+              pill.textContent = evt.ok ? '✓ enriched' : '✗ failed';
+              charCell.appendChild(pill);
+            }
+          }
+          break;
+        }
+        case 'complete':
+          completed = evt;
+          break;
+      }
+    }
+
+    if (!completed) throw new Error('Stream ended without a complete event');
+    extractedEntries = completed.entries || [];
     renderTable(extractedEntries);
-    const errLine = data.failed
-      ? ` <span class="flag dup">${data.failed} failed</span>`
+    const errLine = completed.failed
+      ? ` <span class="flag dup">${completed.failed} failed</span>`
       : '';
-    status.innerHTML = `<span class="msg ok">✓ enriched ${data.enriched}/${data.total}</span>` + errLine;
+    status.innerHTML =
+      `<span class="msg ok">✓ enriched ${completed.enriched}/${completed.total}</span>` + errLine;
   } catch (e) {
     status.innerHTML = `<span class="msg err">Error: ${e.message}</span>`;
   } finally {
@@ -829,8 +944,9 @@ document.getElementById('append-btn').addEventListener('click', async () => {
       renderTable(d.entries);
       document.getElementById('enrich-btn').disabled = false;
       document.getElementById('append-btn').disabled = false;
+      document.getElementById('save-staging-btn').disabled = false;
       document.getElementById('stage-status').innerHTML =
-        `<span class="msg ok">${d.count} entries already staged</span>`;
+        `<span class="msg ok">${d.count} entries already staged — edit the table below and click <strong>Save staging</strong> to update</span>`;
     }
   } catch (_) {}
 })();

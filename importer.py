@@ -860,10 +860,16 @@ async def _enrich_entry(entry: Dict) -> Dict:
 async def enrich_staging():
     """Run the local LLM over every staged entry to fill in mnemonic and
     example sentence fields. Sequential (Qwen is single-GPU on Mac so parallel
-    calls just queue) — caller should expect ~3-5s per entry.
+    calls just queue) — ~3-5s per entry.
 
-    Returns a summary the UI uses to decide whether the user wants to
-    review again before appending.
+    Returns Server-Sent Events so the UI can show which word is being
+    processed and update rows as each one completes.
+
+    Event types:
+      started     {total, to_enrich}   — how many will actually be called
+      enriching   {index, char, done, total}  — before each LLM call
+      entry_done  {index, char, ok, entry, error?}  — after each call
+      complete    {total, enriched, failed, entries}  — all done, staging saved
     """
     if not STAGING_PATH.exists():
         raise HTTPException(400, detail="No staged entries. Stage first.")
@@ -871,34 +877,71 @@ async def enrich_staging():
     if not entries:
         raise HTTPException(400, detail="staging.json is empty.")
 
-    enriched = 0
-    failed = 0
-    for i, e in enumerate(entries):
-        # Skip entries that already have both fields — re-running /enrich
-        # shouldn't burn LLM time on already-done work. Override by clearing
-        # mnemonic in the UI first.
-        if e.get("mnemonic") and e.get("example_zh"):
-            continue
-        try:
-            entries[i] = await _enrich_entry(e)
-            if entries[i].get("mnemonic") and entries[i].get("example_zh"):
-                enriched += 1
-            else:
-                failed += 1
-        except Exception as ex:
-            entries[i]["enrich_error"] = str(ex)
-            failed += 1
+    # Snapshot for the generator closure — the list is mutated in place.
+    work_entries = list(entries)
 
-    STAGING_PATH.write_text(
-        json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8",
+    async def event_stream():
+        todo = [
+            (i, e) for i, e in enumerate(work_entries)
+            if not (e.get("mnemonic") and e.get("example_zh"))
+        ]
+        yield _sse({"type": "started", "total": len(work_entries), "to_enrich": len(todo)})
+
+        enriched = 0
+        failed = 0
+        for done_count, (i, e) in enumerate(todo):
+            char = (e.get("char") or "").strip()
+            yield _sse({
+                "type": "enriching",
+                "index": i,
+                "char": char,
+                "done": done_count,
+                "total": len(todo),
+            })
+            try:
+                result = await _enrich_entry(dict(e))
+                work_entries[i] = result
+                ok = bool(result.get("mnemonic") and result.get("example_zh"))
+                if ok:
+                    enriched += 1
+                else:
+                    failed += 1
+                yield _sse({
+                    "type": "entry_done",
+                    "index": i,
+                    "char": char,
+                    "ok": ok,
+                    "error": result.get("enrich_error") if not ok else None,
+                    "entry": result,
+                })
+            except Exception as ex:
+                work_entries[i]["enrich_error"] = str(ex)
+                failed += 1
+                yield _sse({
+                    "type": "entry_done",
+                    "index": i,
+                    "char": char,
+                    "ok": False,
+                    "error": str(ex),
+                    "entry": work_entries[i],
+                })
+
+        STAGING_PATH.write_text(
+            json.dumps(work_entries, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        yield _sse({
+            "type": "complete",
+            "total": len(work_entries),
+            "enriched": enriched,
+            "failed": failed,
+            "entries": work_entries,
+        })
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-    return {
-        "ok": True,
-        "total": len(entries),
-        "enriched": enriched,
-        "failed": failed,
-        "entries": entries,
-    }
 
 
 @app.post("/stage")
